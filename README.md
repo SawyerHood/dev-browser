@@ -35,6 +35,11 @@ If your package manager blocks lifecycle scripts, run `npm rebuild -g dev-browse
 dev-browser`, or `bun pm -g trust dev-browser`. The CLI will also try to download its binary on first use. For a
 private mirror, set `DEV_BROWSER_DOWNLOAD_BASE`; set `DEV_BROWSER_SKIP_DOWNLOAD=1` if you install the binary yourself.
 
+The default Linux x64 binary needs a CPU with AVX2 and BMI2 (Intel Haswell, AMD Excavator or newer). On older x64
+CPUs (SSE4.2 and POPCNT are still required) the installer picks `dev-browser-linux-x64-baseline` instead, based on
+`/proc/cpuinfo`. Set `DEV_BROWSER_BASELINE=1` to force the baseline build, or `DEV_BROWSER_BASELINE=0` to always use
+the default one.
+
 ### Quick start
 
 ```bash

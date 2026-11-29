@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added a `dev-browser-linux-x64-baseline` release binary (x86-64-v2: SSE4.2 and POPCNT) for x64 CPUs without AVX2 or BMI2, such as Intel Core before Haswell, Atom/Celeron/Pentium chips without AVX2 and AMD Bulldozer to Steamroller, where the default Linux x64 binary dies with `Illegal instruction`. The installer picks it from `/proc/cpuinfo`; `DEV_BROWSER_BASELINE=1/0` overrides. On CPUs (or VM CPU models) that report no SSE4.2 or POPCNT the installer warns, and a SIGILL from the binary now comes with a hint that matches the CPU flags.
+
 ## [1.0.0] - 2026-11-03
 
 - First stable 1.0 release: 1.0.0-rc.4 plus one fix. See the release candidates below for everything new since 0.2.9.

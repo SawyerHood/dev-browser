@@ -25,6 +25,9 @@ if (plat.error) {
   process.exit(0);
 }
 
+const cpuWarning = dl.cpuWarning();
+if (cpuWarning) console.warn(`dev-browser: warning: ${cpuWarning}.`);
+
 dl.downloadBinary({ log: (m) => console.log(m) })
   .then(() => {
     dl.relinkGlobal({ log: (m) => console.log(m) });

@@ -36,7 +36,9 @@ jobs:
       - name: Build all targets
         run: |
           bun run scripts/build.ts daemon
-          for t in bun-linux-x64 bun-linux-arm64 bun-darwin-arm64 bun-darwin-x64; do
+          # bun-linux-x64 needs a CPU with AVX2 and BMI2 (x86-64-v3; Haswell or Excavator and newer).
+          # bun-linux-x64-baseline (x86-64-v2, SSE4.2) runs on older x86-64 CPUs that die with SIGILL on the default build.
+          for t in bun-linux-x64 bun-linux-x64-baseline bun-linux-arm64 bun-darwin-arm64 bun-darwin-x64; do
             name=$(echo $t | sed 's/^bun-//')
             bun run scripts/build.ts all --target $t --outfile dist/dev-browser-$name
           done
@@ -50,6 +52,29 @@ jobs:
           case "$out" in *"$v"*) ;; *) echo "::error::--version output '$out' does not contain $v"; exit 1 ;; esac
           dist/dev-browser-linux-x64 --help | head -n 1
           (cd dist && sha256sum -c SHA256SUMS)
+      - name: Smoke test linux-x64-baseline binary on emulated CPUs without AVX2/BMI2
+        timeout-minutes: 10
+        # QEMU user mode emulates older CPU models: Nehalem (SSE4.2, no AVX) and Opteron_G5 (AMD
+        # Piledriver such as the FX-4300: AVX, FMA, BMI1, no AVX2 or BMI2). It runs in a Debian
+        # container because the runner's own glibc is built for x86-64-v3, so its loader would die
+        # before reaching dev-browser. The default build runs as a control and must die.
+        run: |
+          v="$(node -p 'require("./package.json").version')"
+          chmod +x dist/dev-browser-linux-x64 dist/dev-browser-linux-x64-baseline
+          docker run --rm -e V="$v" -v "$PWD/dist:/dist:ro" debian:trixie-slim bash -euc '
+            { apt-get update -qq && apt-get install -y -qq qemu-user >/dev/null; } || { echo "::error::could not install qemu-user in the container"; exit 1; }
+            qemu-x86_64 --version | head -n 1
+            for m in Nehalem Opteron_G5; do
+              out=$(qemu-x86_64 -cpu $m /dist/dev-browser-linux-x64-baseline --version) || { echo "::error::baseline binary failed under -cpu $m"; exit 1; }
+              echo "baseline under -cpu $m: $out"
+              case "$out" in *"$V"*) ;; *) echo "::error::baseline --version output $out does not contain $V"; exit 1 ;; esac
+            done
+            if qemu-x86_64 -cpu Opteron_G5 /dist/dev-browser-linux-x64 --version >/dev/null 2>&1; then
+              echo "::error::default linux-x64 build ran under -cpu Opteron_G5, so this QEMU does not enforce CPU features"
+              exit 1
+            fi
+            echo "default linux-x64 build dies under -cpu Opteron_G5, as expected"
+          '
       - name: Package check (published tarball is shim + scripts only)
         run: |
           pack_dir="$(mktemp -d)"

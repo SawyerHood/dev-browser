@@ -8,6 +8,8 @@
 //                                (default https://github.com/<REPO>/releases/download/v<VERSION>)
 //   DEV_BROWSER_REPO=owner/name       GitHub repo used to build the default base
 //   DEV_BROWSER_VERSION=x.y.z         release version used to build the default base
+//   DEV_BROWSER_BASELINE=1|0          Linux x64 only: force (1) or refuse (0) the baseline build
+//                                (default: baseline when /proc/cpuinfo lacks avx2 or bmi2)
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
@@ -38,18 +40,91 @@ function downloadBase() {
   return (b && b.replace(/\/+$/, "")) || defaultBase();
 }
 
+/** The `flags` of a Linux /proc/cpuinfo listing as a Set, or null when it has no flags line. */
+function cpuFlags(cpuinfo) {
+  const line = String(cpuinfo || "")
+    .split("\n")
+    .find((l) => /^flags\s*:/.test(l));
+  if (!line) return null;
+  return new Set(line.slice(line.indexOf(":") + 1).trim().split(/\s+/));
+}
+
+/**
+ * True when a /proc/cpuinfo listing shows a CPU without AVX2 or BMI2. The default linux-x64
+ * build targets x86-64-v3 (Intel Haswell, AMD Excavator and newer) and dies with SIGILL on
+ * such CPUs, so they need the baseline (x86-64-v2) build. Unknown input returns false.
+ */
+function cpuNeedsBaseline(cpuinfo) {
+  const flags = cpuFlags(cpuinfo);
+  return !!flags && !(flags.has("avx2") && flags.has("bmi2"));
+}
+
+/**
+ * True when a /proc/cpuinfo listing shows a CPU below x86-64-v2 (no SSE4.2 or no POPCNT:
+ * Core 2, first Atom, AMD K10 and older), where neither x64 build runs. VMs with a generic CPU
+ * model (qemu64, kvm64) report the same while the host may run the baseline build fine, so
+ * callers only warn. Unknown input returns false.
+ */
+function cpuTooOld(cpuinfo) {
+  const flags = cpuFlags(cpuinfo);
+  return !!flags && !(flags.has("sse4_2") && flags.has("popcnt"));
+}
+
+/** DEV_BROWSER_BASELINE: true for 1/true/yes, false for 0/false/no, null when unset or anything else. */
+function baselineOverride(env) {
+  const v = String(env.DEV_BROWSER_BASELINE || "").trim().toLowerCase();
+  if (["1", "true", "yes"].includes(v)) return true;
+  if (["0", "false", "no"].includes(v)) return false;
+  return null;
+}
+
+/** opts.cpuinfo, else /proc/cpuinfo, else "" (unreadable: treated as unknown). */
+function readCpuinfo(opts) {
+  if (opts.cpuinfo !== undefined) return opts.cpuinfo;
+  try {
+    return fs.readFileSync("/proc/cpuinfo", "utf8");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Whether this Linux x64 machine should get the baseline build. DEV_BROWSER_BASELINE=1/0
+ * forces the choice; otherwise /proc/cpuinfo decides, and unknown flags keep the default build.
+ */
+function wantsBaseline(opts = {}) {
+  const forced = baselineOverride(opts.env || process.env);
+  return forced !== null ? forced : cpuNeedsBaseline(readCpuinfo(opts));
+}
+
+/** Warning for Linux x64 CPUs (or VM CPU models) that report no SSE4.2 or POPCNT, else null. */
+function cpuWarning(opts = {}) {
+  const osPlatform = opts.platform || os.platform();
+  const osArch = opts.arch || os.arch();
+  if (osPlatform !== "linux" || osArch !== "x64" || !cpuTooOld(readCpuinfo(opts))) return null;
+  return (
+    "this CPU reports no SSE4.2 or POPCNT, which every prebuilt dev-browser x64 binary needs. " +
+    "In a VM with a generic CPU model (qemu64, kvm64), set the CPU type to host or x86-64-v2"
+  );
+}
+
 /**
  * Asset name for this machine, or { error } when there is no prebuilt binary.
  * Windows gets a soft message (package.json has no "os" field on purpose).
+ * Linux x64 CPUs without AVX2/BMI2 get `dev-browser-linux-x64-baseline` (see wantsBaseline).
+ * `opts` ({ platform, arch, env, cpuinfo }) exists for tests; callers pass nothing.
  */
-function platformAsset() {
+function platformAsset(opts = {}) {
   const platformMap = { darwin: "darwin", linux: "linux", win32: "windows" };
   const archMap = { x64: "x64", arm64: "arm64" };
-  const plat = platformMap[os.platform()];
-  const arch = archMap[os.arch()];
-  if (!plat || !arch) return { error: `no prebuilt binary for ${os.platform()}/${os.arch()}` };
+  const osPlatform = opts.platform || os.platform();
+  const osArch = opts.arch || os.arch();
+  const plat = platformMap[osPlatform];
+  const arch = archMap[osArch];
+  if (!plat || !arch) return { error: `no prebuilt binary for ${osPlatform}/${osArch}` };
   if (plat === "windows") return { error: "Windows is not supported yet (planned after 1.0)" };
-  return { asset: `dev-browser-${plat}-${arch}`, plat, arch };
+  const baseline = plat === "linux" && arch === "x64" && wantsBaseline(opts);
+  return { asset: `dev-browser-${plat}-${arch}${baseline ? "-baseline" : ""}`, plat, arch, baseline };
 }
 
 function fetch(url, redirects = 0) {
@@ -86,19 +161,32 @@ function findChecksum(sumsText, asset) {
 /**
  * Download `<base>/<asset>` and `<base>/SHA256SUMS`, verify, and write the
  * binary atomically to `dest` (mode 0755). Resolves { dest, asset, base }.
- * Throws on any failure (nothing is left at dest).
+ * Throws on any failure (nothing is left at dest). `opts.platform/arch/env/cpuinfo`
+ * are passed to platformAsset (tests only).
  */
 async function downloadBinary(opts = {}) {
   const log = opts.log || (() => {});
   const base = opts.base || downloadBase();
   const dest = opts.dest || binPath;
-  const p = platformAsset();
+  const p = platformAsset({ platform: opts.platform, arch: opts.arch, env: opts.env, cpuinfo: opts.cpuinfo });
   if (p.error) throw new Error(p.error);
   const { asset } = p;
+  // Releases and mirrors made before the baseline build existed do not have it.
+  const why = baselineOverride(opts.env || process.env) ? "DEV_BROWSER_BASELINE asks for" : "this CPU has no AVX2 or BMI2 and needs";
+  const noBaseline = p.baseline
+    ? ` (${why} ${asset}, which ${base} does not provide; use a release that ` +
+      "ships it, or set DEV_BROWSER_BASELINE=0 to download the default build anyway)"
+    : "";
   log(`dev-browser: downloading ${asset} v${VERSION} from ${base}`);
-  const [bin, sums] = await Promise.all([fetch(`${base}/${asset}`), fetch(`${base}/SHA256SUMS`)]);
+  let bin, sums;
+  try {
+    [bin, sums] = await Promise.all([fetch(`${base}/${asset}`), fetch(`${base}/SHA256SUMS`)]);
+  } catch (err) {
+    if (noBaseline && /^HTTP 404 /.test(err.message) && err.message.endsWith(`/${asset}`)) err.message += noBaseline;
+    throw err;
+  }
   const expected = findChecksum(sums.toString("utf8"), asset);
-  if (!expected) throw new Error(`SHA256SUMS has no entry for ${asset}`);
+  if (!expected) throw new Error(`SHA256SUMS has no entry for ${asset}${noBaseline}`);
   const actual = crypto.createHash("sha256").update(bin).digest("hex");
   if (expected !== actual) throw new Error(`checksum mismatch for ${asset}: expected ${expected}, got ${actual}`);
   fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -171,6 +259,12 @@ module.exports = {
   defaultBase,
   downloadBase,
   platformAsset,
+  cpuFlags,
+  readCpuinfo,
+  cpuNeedsBaseline,
+  cpuTooOld,
+  cpuWarning,
+  wantsBaseline,
   findChecksum,
   fetch,
   downloadBinary,

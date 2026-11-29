@@ -22,8 +22,24 @@ function runBinary() {
     // Could not run (musl vs glibc, CPU without AVX2, noexec mount, truncated download) or died by signal.
     const why = r.error ? r.error.message : r.signal ? `killed by ${r.signal}` : "unknown error";
     console.error(`dev-browser: could not run the prebuilt binary ${bin}: ${why}`);
+    if (r.signal === "SIGILL" && process.platform === "linux" && process.arch === "x64") {
+      // The default linux-x64 build needs AVX2 and BMI2; postinstall picks the baseline build on CPUs
+      // without them. Bun's crash handler also ends in SIGILL, so read the CPU flags before blaming them.
+      const tooOld = dl.cpuWarning();
+      const flags = dl.cpuFlags(dl.readCpuinfo({}));
+      if (tooOld) console.error(`dev-browser: ${tooOld}.`);
+      else if (!flags || !(flags.has("avx2") && flags.has("bmi2"))) {
+        // CPU lacks AVX2/BMI2 (or its flags are unknown): the installed binary may be the default build.
+        console.error(
+          "dev-browser: SIGILL can mean this binary uses CPU instructions this machine lacks. To download the\n" +
+            "  baseline build (no AVX2/BMI2), run `DEV_BROWSER_BASELINE=1 npm rebuild -g dev-browser` (drop -g for a project install).",
+        );
+      } else {
+        console.error("dev-browser: this CPU has AVX2 and BMI2, so this SIGILL is more likely a crash than a CPU mismatch.");
+      }
+    }
     console.error(
-      "dev-browser: hints: check `file " + bin + "` matches this OS/CPU (glibc x64/arm64 and macOS builds only; no musl/baseline yet);\n" +
+      "dev-browser: hints: check `file " + bin + "` matches this OS/CPU (glibc x64/arm64 and macOS builds only, plus linux-x64-baseline; no musl yet);\n" +
         "  if the download was truncated, delete it and rerun `dev-browser` (it re-downloads) or `npm rebuild -g dev-browser`;\n" +
         "  on a noexec mount or unsupported CPU: git clone https://github.com/" + dl.REPO + " && bun run build" +
         (fs.existsSync(dl.devEntry) ? "\n  (dev checkout: remove " + bin + " and the shim runs " + dl.devEntry + " with bun)." : "."),
